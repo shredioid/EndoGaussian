@@ -140,6 +140,9 @@ class OptimizationParams(ParamGroup):
         self.opacity_threshold_coarse = 0.005
         self.opacity_threshold_fine_init = 0.005
         self.opacity_threshold_fine_after = 0.005
+        # 高斯点数上限（显存保险）：>0 时达到上限就停止新增高斯（只剪枝），
+        # 这样可以把 densify 阈值调激进以提升质量，同时保证显存不爆。
+        self.max_points = 0
         
         super().__init__(parser, "Optimization Parameters")
 

@@ -165,7 +165,20 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             ssim_loss = ssim(rendered_images,gt_images)
             loss += opt.lambda_dssim * (1.0-ssim_loss)
         if opt.lambda_lpips !=0:
-            lpipsloss = lpips_loss(rendered_images,gt_images,lpips_model)
+            # 显存保护：LPIPS 用 VGG16，在 1000x1000 上前向+反向激活可占 1~2GB。
+            # 超过 640px 时先缩到长边 512 再算（LPIPS 对尺度不敏感）。
+            if rendered_images.shape[-1] > 640:
+                s = 512.0 / float(rendered_images.shape[-1])
+                size = (max(1, int(round(rendered_images.shape[-2] * s))),
+                        max(1, int(round(rendered_images.shape[-1] * s))))
+                lpipsloss = lpips_loss(
+                    torch.nn.functional.interpolate(rendered_images, size=size,
+                                                    mode="bilinear", align_corners=False),
+                    torch.nn.functional.interpolate(gt_images, size=size,
+                                                    mode="bilinear", align_corners=False),
+                    lpips_model)
+            else:
+                lpipsloss = lpips_loss(rendered_images,gt_images,lpips_model)
             loss += opt.lambda_lpips * lpipsloss
         
         loss.backward()

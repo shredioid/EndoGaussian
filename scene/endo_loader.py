@@ -50,11 +50,21 @@ class EndoNeRF_Dataset(object):
         datadir,
         downsample=1.0,
         test_every=8,
-        mode='binocular'
+        mode='binocular',
+        init_pts=None
     ):
+        # 分辨率：优先按 images/ 的真实尺寸（deepAndColmap 流程为 1000x1000）；
+        # 找不到图像时退回官方 EndoNeRF 的 640x512。
+        # ⚠️ 该值同时用于 FoV 计算与 get_pts_cam 的网格，写错会让几何整体错位。
+        _imgs = sorted(glob.glob(os.path.join(datadir, "images", "*.png")))
+        if _imgs:
+            with Image.open(_imgs[0]) as _im:
+                _w, _h = _im.size
+        else:
+            _w, _h = 640, 512
         self.img_wh = (
-            int(640 / downsample),
-            int(512 / downsample),
+            int(_w / downsample),
+            int(_h / downsample),
         )
         self.root_dir = datadir
         self.downsample = downsample 
@@ -62,6 +72,9 @@ class EndoNeRF_Dataset(object):
         self.transform = T.ToTensor()
         self.white_bg = False
         self.mode = mode
+        # 初始点云上限：单目分支原本用 frame 0 的**全部**有效像素（占位 mask 时 = 全图 100 万点，
+        # 1000x1000 训练会直接 CUDA OOM）。默认 20 万，与官方带 mask 数据量级一致。
+        self.init_pts = int(init_pts) if init_pts else 200_000
 
         self.load_meta()
         print(f"meta data loaded, total image:{len(self.image_paths)}")
@@ -117,7 +130,21 @@ class EndoNeRF_Dataset(object):
         assert len(self.image_paths) == poses.shape[0], "the number of images should equal to the number of poses"
         assert len(self.depth_paths) == poses.shape[0], "the number of depth images should equal to number of poses"
         assert len(self.masks_paths) == poses.shape[0], "the number of masks should equal to the number of poses"
-        
+
+    def _resize(self, arr, is_mask=False):
+        """按 self.img_wh 缩放读入的数组（downsample=1 时原样返回，兼容官方 640x512 数据）。
+
+        用于 `--resolution` 降分辨率训练：磁盘上仍是 1000x1000，显存不够时直接
+        `--resolution 800` 即可，无需重新生成数据（focal 已在 load_meta 里按 downsample 缩放）。
+        """
+        if self.downsample == 1.0 or arr is None:
+            return arr
+        W, H = self.img_wh
+        if arr.shape[0] == H and arr.shape[1] == W:
+            return arr
+        interp = cv2.INTER_NEAREST if is_mask else cv2.INTER_AREA
+        return cv2.resize(arr, (W, H), interpolation=interp)
+
     def format_infos(self, split):
         cameras = []
         
@@ -129,16 +156,15 @@ class EndoNeRF_Dataset(object):
         for idx in tqdm(idxs):
             # mask / depth
             mask_path = self.masks_paths[idx]
-            mask = Image.open(mask_path)
-            mask = 1 - np.array(mask) / 255.0
+            mask = 1 - self._resize(np.array(Image.open(mask_path)), is_mask=True) / 255.0
             depth_path = self.depth_paths[idx]
             if self.mode == 'binocular':
-                depth = np.array(Image.open(depth_path))
+                depth = self._resize(np.array(Image.open(depth_path)))
                 close_depth = np.percentile(depth[depth!=0], 3.0)
                 inf_depth = np.percentile(depth[depth!=0], 99.8)
                 depth = np.clip(depth, close_depth, inf_depth)
             elif self.mode == 'monocular':
-                depth = np.array(Image.open(self.depth_paths[idx]))[...,0] / 255.0
+                depth = self._resize(np.array(Image.open(self.depth_paths[idx]))[...,0] / 255.0)
                 depth[depth!=0] = (1 / depth[depth!=0])*0.4
                 depth[depth==0] = depth.max()
                 depth = depth[...,None]
@@ -147,7 +173,7 @@ class EndoNeRF_Dataset(object):
             depth = torch.from_numpy(depth)
             mask = self.transform(mask).bool()
             # color
-            color = np.array(Image.open(self.image_paths[idx]))/255.0
+            color = self._resize(np.array(Image.open(self.image_paths[idx]))/255.0)
             image = self.transform(color)
             # times           
             time = self.image_times[idx]
@@ -188,6 +214,10 @@ class EndoNeRF_Dataset(object):
             color, depth, mask = self.get_color_depth_mask(0, mode=self.mode)
             pts, colors, _ = self.get_pts_cam(depth, mask, color, disable_mask=False)
             pts = self.get_pts_wld(pts, self.image_poses[0])
+            # 限制初始点数（见 __init__ 的 self.init_pts 说明），避免占位 mask 造成 OOM
+            if self.init_pts and pts.shape[0] > self.init_pts:
+                sel_idxs = np.random.choice(pts.shape[0], self.init_pts, replace=False)
+                pts, colors = pts[sel_idxs], colors[sel_idxs]
             normals = np.zeros((pts.shape[0], 3))
         
         return pts, colors, normals
@@ -205,17 +235,17 @@ class EndoNeRF_Dataset(object):
     
     def get_color_depth_mask(self, idx, mode):
         if mode == 'binocular':
-            depth = np.array(Image.open(self.depth_paths[idx]))
+            depth = self._resize(np.array(Image.open(self.depth_paths[idx])))
             close_depth = np.percentile(depth[depth!=0], 3.0)
             inf_depth = np.percentile(depth[depth!=0], 99.8)
             depth = np.clip(depth, close_depth, inf_depth)
         else:
-            depth = np.array(Image.open(self.depth_paths[idx]))[..., 0] / 255.0
+            depth = self._resize(np.array(Image.open(self.depth_paths[idx]))[..., 0] / 255.0)
             depth[depth!=0] = (1 / depth[depth!=0])*0.4
             depth[depth==0] = depth.max()
 
-        mask = 1 - np.array(Image.open(self.masks_paths[idx]))/255.0
-        color = np.array(Image.open(self.image_paths[idx]))/255.0
+        mask = 1 - self._resize(np.array(Image.open(self.masks_paths[idx])), is_mask=True)/255.0
+        color = self._resize(np.array(Image.open(self.image_paths[idx]))/255.0)
         return color, depth, mask
              
     def get_pts_cam(self, depth, mask, color, disable_mask=False):

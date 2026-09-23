@@ -191,12 +191,26 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
                            ply_path=ply_path)
     return scene_info
 
-def readEndoNeRFInfo(datadir, mode):
+def readEndoNeRFInfo(datadir, mode, resolution=None):
     # load camera infos
     from scene.endo_loader import EndoNeRF_Dataset
+    # --resolution: 训练分辨率（取图像宽的一边为基准），显存不够时可降，无需重新生成数据
+    downsample = 1.0
+    try:
+        res = float(resolution) if resolution is not None else -1.0
+    except (TypeError, ValueError):
+        res = -1.0
+    if res > 0:
+        img_dir = os.path.join(datadir, "images")
+        names = sorted(n for n in os.listdir(img_dir) if n.lower().endswith(".png")) \
+            if os.path.isdir(img_dir) else []
+        if names:
+            with Image.open(os.path.join(img_dir, names[0])) as _im:
+                downsample = float(_im.size[0]) / res
+            print(f"[EndoNeRF] resolution={res:g} -> downsample={downsample:g}")
     endo_dataset = EndoNeRF_Dataset(
         datadir=datadir,
-        downsample=1.0,
+        downsample=downsample,
         mode=mode
     )
     train_cam_infos = endo_dataset.format_infos(split="train")

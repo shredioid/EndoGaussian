@@ -161,6 +161,8 @@ class GaussianModel:
     
     def training_setup(self, training_args):
         self.percent_dense = training_args.percent_dense
+        # 点数上限（显存保险，见 arguments/__init__.py 的 max_points 说明）
+        self.max_points = int(getattr(training_args, "max_points", 0) or 0)
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self._deformation_accum = torch.zeros((self.get_xyz.shape[0],3),device="cuda")
@@ -462,6 +464,9 @@ class GaussianModel:
         torch.cuda.empty_cache()
 
     def densify(self, max_grad, min_opacity, extent, max_screen_size):
+        # 点数上限保护：达到 max_points 后不再新增高斯（可能超出上限一轮，约几个百分点）
+        if self.max_points and self.get_xyz.shape[0] >= self.max_points:
+            return
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
