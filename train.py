@@ -202,6 +202,17 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
 
             # Log and save
             timer.pause()
+            if iteration % 500 == 0:
+                with torch.no_grad():
+                    bad = (torch.isnan(gaussians.get_xyz).any() or
+                           torch.isinf(gaussians.get_xyz).any() or
+                           torch.isnan(gaussians.get_opacity).any() or
+                           torch.isinf(gaussians.get_scaling).any())
+                if bad:
+                    print("\n[WARN][iter {}] 检测到 NaN/inf（xyz / opacity / scaling）——"
+                          "模型已退化，建议立即停止：通常是 scale 失控"
+                          "（把 opacity_reset_interval 设得 > iterations 会让大高斯永不清理）"
+                          .format(iteration))
             training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, [pipe, background], stage)
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
