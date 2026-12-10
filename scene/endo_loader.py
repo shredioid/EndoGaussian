@@ -51,7 +51,8 @@ class EndoNeRF_Dataset(object):
         downsample=1.0,
         test_every=8,
         mode='binocular',
-        init_pts=None
+        init_pts=None,
+        structure_folder='structure'
     ):
         # 分辨率：优先按 images/ 的真实尺寸（deepAndColmap 流程为 1000x1000）；
         # 找不到图像时退回官方 EndoNeRF 的 640x512。
@@ -68,6 +69,8 @@ class EndoNeRF_Dataset(object):
         )
         self.root_dir = datadir
         self.downsample = downsample 
+        # 结构/分割引导通道目录名（与 images/masks/depth 同级）
+        self.structure_folder = structure_folder
         self.blender2opencv = np.eye(4)
         self.transform = T.ToTensor()
         self.white_bg = False
@@ -131,6 +134,17 @@ class EndoNeRF_Dataset(object):
         assert len(self.depth_paths) == poses.shape[0], "the number of depth images should equal to number of poses"
         assert len(self.masks_paths) == poses.shape[0], "the number of masks should equal to the number of poses"
 
+        # 结构/分割引导通道（可选）：从 root_dir/<structure_folder>/ 按文件名 stem 索引。
+        self.structure_by_stem = self._find_structure_files(self.structure_folder)
+        self.has_structure = bool(self.structure_by_stem)
+        if self.has_structure:
+            print(f"[Structure] found {len(self.structure_by_stem)} maps in '{self.structure_folder}/' "
+                  f"({len(self.image_paths)} images)")
+        elif self.structure_folder and os.path.isdir(os.path.join(self.root_dir, self.structure_folder)):
+            print(f"[Structure] folder '{self.structure_folder}/' exists but no readable maps found — structure channel disabled.")
+        else:
+            print(f"[Structure] no folder '{self.structure_folder}/' — structure channel disabled.")
+
     def _resize(self, arr, is_mask=False):
         """按 self.img_wh 缩放读入的数组（downsample=1 时原样返回，兼容官方 640x512 数据）。
 
@@ -144,6 +158,59 @@ class EndoNeRF_Dataset(object):
             return arr
         interp = cv2.INTER_NEAREST if is_mask else cv2.INTER_AREA
         return cv2.resize(arr, (W, H), interpolation=interp)
+
+    def _find_structure_files(self, folder):
+        """Scan `root_dir/<folder>/` for per-frame structure maps and index them by file stem."""
+        if not folder:
+            return {}
+        root = os.path.join(self.root_dir, folder)
+        if not os.path.isdir(root):
+            return {}
+        exts = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.npy', '.npz')
+        by_stem = {}
+        for name in sorted(os.listdir(root)):
+            if name.lower().endswith(exts):
+                by_stem[os.path.splitext(name)[0]] = os.path.join(root, name)
+        return by_stem
+
+    def _read_structure_array(self, path):
+        """Read one structure map from disk and normalize it to a float32 array in [0, 1].
+
+        Accepts 2D (H, W) or 3D (H, W, C) data. For 3D inputs the first channel is used
+        (matching KFSLAM's convention of taking channel 0 of a multi-channel prediction).
+        """
+        ext = os.path.splitext(path)[1].lower()
+        if ext == '.npy':
+            arr = np.load(path)
+        elif ext == '.npz':
+            arr = np.load(path)['arr_0']
+        else:
+            arr = np.array(Image.open(path))
+
+        if arr.ndim == 3:
+            arr = arr[..., 0]
+        elif arr.ndim != 2:
+            raise ValueError(f"[Structure] expected 2D or 3D data, got shape {arr.shape} from {path}")
+
+        if arr.dtype == np.uint8:
+            arr = arr.astype(np.float32) / 255.0
+        elif arr.dtype == np.uint16:
+            arr = arr.astype(np.float32) / 65535.0
+        else:
+            arr = arr.astype(np.float32)
+            if arr.max() > 1.0:
+                arr = arr / 255.0
+        return np.clip(arr, 0.0, 1.0)
+
+    def _load_structure(self, idx):
+        """Return the resized [0, 1] structure map for frame `idx`, or None if unavailable."""
+        if not self.has_structure:
+            return None
+        img_stem = os.path.splitext(os.path.basename(self.image_paths[idx]))[0]
+        spath = self.structure_by_stem.get(img_stem)
+        if spath is None:
+            return None
+        return self._resize(self._read_structure_array(spath))
 
     def format_infos(self, split):
         cameras = []
@@ -182,18 +249,23 @@ class EndoNeRF_Dataset(object):
             # fov
             FovX = focal2fov(self.focal[0], self.img_wh[0])
             FovY = focal2fov(self.focal[1], self.img_wh[1])
-            
+
+            # 结构/分割引导通道（可选）：不存在时为 None
+            structure = self._load_structure(idx)
+            if structure is not None:
+                structure = torch.from_numpy(structure).float().unsqueeze(0)  # [1, H, W]
+
             cameras.append(Camera(colmap_id=idx,R=R,T=T,FoVx=FovX,FoVy=FovY,image=image, depth=depth, mask=mask, gt_alpha_mask=None,
                           image_name=f"{idx}",uid=idx,data_device=torch.device("cuda"),time=time,
-                          Znear=None, Zfar=None))
+                          Znear=None, Zfar=None, structure=structure))
         return cameras
     
     def get_init_pts(self, sampling='random'):
         if self.mode == 'binocular':
-            pts_total, colors_total = [], []
+            pts_total, colors_total, structs_total = [], [], []
             for idx in self.train_idxs:
-                color, depth, mask = self.get_color_depth_mask(idx, mode=self.mode)
-                pts, colors, _ = self.get_pts_cam(depth, mask, color, disable_mask=False)
+                color, depth, mask, structure = self.get_color_depth_mask(idx, mode=self.mode)
+                pts, colors, _, structures = self.get_pts_cam(depth, mask, color, disable_mask=False, structure=structure)
                 pts = self.get_pts_wld(pts, self.image_poses[idx])
                 num_pts = pts.shape[0]
                 if sampling == 'fps':
@@ -203,24 +275,29 @@ class EndoNeRF_Dataset(object):
                 else:
                     raise ValueError(f'{sampling} sampling has not been implemented yet.')
                 pts_sel, colors_sel = pts[sel_idxs], colors[sel_idxs]
+                structs_sel = structures[sel_idxs]
                 pts_total.append(pts_sel)
                 colors_total.append(colors_sel)
+                structs_total.append(structs_sel)
             pts_total = np.concatenate(pts_total)
             colors_total = np.concatenate(colors_total)
+            structs_total = np.concatenate(structs_total)
             sel_idxs = np.random.choice(pts_total.shape[0], 30_000, replace=True)
             pts, colors = pts_total[sel_idxs], colors_total[sel_idxs]
+            structures = structs_total[sel_idxs]
             normals = np.zeros((pts.shape[0], 3))
         elif self.mode == 'monocular':
-            color, depth, mask = self.get_color_depth_mask(0, mode=self.mode)
-            pts, colors, _ = self.get_pts_cam(depth, mask, color, disable_mask=False)
+            color, depth, mask, structure = self.get_color_depth_mask(0, mode=self.mode)
+            pts, colors, _, structures = self.get_pts_cam(depth, mask, color, disable_mask=False, structure=structure)
             pts = self.get_pts_wld(pts, self.image_poses[0])
             # 限制初始点数（见 __init__ 的 self.init_pts 说明），避免占位 mask 造成 OOM
             if self.init_pts and pts.shape[0] > self.init_pts:
                 sel_idxs = np.random.choice(pts.shape[0], self.init_pts, replace=False)
                 pts, colors = pts[sel_idxs], colors[sel_idxs]
+                structures = structures[sel_idxs]
             normals = np.zeros((pts.shape[0], 3))
         
-        return pts, colors, normals
+        return pts, colors, normals, structures
         
     def get_pts_wld(self, pts, pose):
         R, T = pose
@@ -246,9 +323,11 @@ class EndoNeRF_Dataset(object):
 
         mask = 1 - self._resize(np.array(Image.open(self.masks_paths[idx])), is_mask=True)/255.0
         color = self._resize(np.array(Image.open(self.image_paths[idx]))/255.0)
-        return color, depth, mask
+        # 结构/分割引导通道（[H, W] float in [0,1]，不存在时为 None）
+        structure = self._load_structure(idx)
+        return color, depth, mask, structure
              
-    def get_pts_cam(self, depth, mask, color, disable_mask=False):
+    def get_pts_cam(self, depth, mask, color, disable_mask=False, structure=None):
         W, H = self.img_wh
         i, j = np.meshgrid(np.linspace(0, W-1, W), np.linspace(0, H-1, H))
         X_Z = (i-W/2) / self.focal[0]
@@ -257,18 +336,24 @@ class EndoNeRF_Dataset(object):
         X, Y = X_Z * Z, Y_Z * Z
         pts_cam = np.stack((X, Y, Z), axis=-1).reshape(-1, 3)
         color = color.reshape(-1, 3)
-        
-        if not disable_mask:
-            mask = mask.reshape(-1).astype(bool)
-            pts_valid = pts_cam[mask, :]
-            color_valid = color[mask, :]
+        mask_flat = mask.reshape(-1).astype(bool)
+        if structure is not None:
+            structure_flat = structure.reshape(-1).astype(np.float32)
         else:
-            mask = mask.reshape(-1).astype(bool)
+            structure_flat = np.zeros(mask_flat.shape[0], dtype=np.float32)
+
+        if not disable_mask:
+            pts_valid = pts_cam[mask_flat, :]
+            color_valid = color[mask_flat, :]
+            structures_valid = structure_flat[mask_flat]
+        else:
             pts_valid = pts_cam
             color_valid = color
-            color_valid[mask==0, :] = np.ones(3)
+            color_valid[~mask_flat, :] = np.ones(3)
+            structures_valid = structure_flat
+            structures_valid[~mask_flat] = 0.0
                     
-        return pts_valid, color_valid, mask
+        return pts_valid, color_valid, mask_flat, structures_valid
         
     def get_maxtime(self):
         return self.maxtime

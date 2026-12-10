@@ -60,6 +60,9 @@ class ModelParams(ParamGroup):
         self.mode = 'binocular'
         self.no_fine = False
         self.init_pts = 200_000
+        # 结构/分割引导通道所在目录名（与 masks/ images/ depth/ 同级）。例如 ERCP 乳头边界图。
+        # 目录不存在或为空时自动禁用，不影响原有训练。
+        self.structure_folder = "structure"
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -143,6 +146,11 @@ class OptimizationParams(ParamGroup):
         # 高斯点数上限（显存保险）：>0 时达到上限就停止新增高斯（只剪枝），
         # 这样可以把 densify 阈值调激进以提升质量，同时保证显存不爆。
         self.max_points = 0
+
+        # 结构/分割引导的刚体一致性损失（乳头区域）。
+        # structure_rigidity_weight=0 时关闭；>0 时对区域内高斯的形变位移施加方差惩罚。
+        self.structure_rigidity_weight = 0.0
+        self.structure_threshold = 0.5
         
         super().__init__(parser, "Optimization Parameters")
 

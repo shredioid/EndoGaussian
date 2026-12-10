@@ -112,6 +112,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             render_pkg = render(viewpoint_cam, gaussians, pipe, background, stage=stage)
             image, depth, viewspace_point_tensor, visibility_filter, radii = \
                 render_pkg["render"], render_pkg["depth"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+            means3D_final = render_pkg["means3D_final"]
             gt_image = viewpoint_cam.original_image.cuda().float()
             gt_depth = viewpoint_cam.original_depth.cuda().float()
             mask = viewpoint_cam.mask.cuda()
@@ -161,6 +162,9 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         if stage == "fine" and hyper.time_smoothness_weight != 0:
             tv_loss = gaussians.compute_regulation(2e-2, 2e-2, 2e-2)
             loss += tv_loss
+        if stage == "fine" and opt.structure_rigidity_weight != 0 and gaussians.has_structure:
+            structure_loss = gaussians.structure_rigidity_loss(means3D_final, opt.structure_threshold)
+            loss += opt.structure_rigidity_weight * structure_loss
         if opt.lambda_dssim != 0:
             ssim_loss = ssim(rendered_images,gt_images)
             loss += opt.lambda_dssim * (1.0-ssim_loss)

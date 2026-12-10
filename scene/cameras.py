@@ -18,7 +18,8 @@ class Camera(nn.Module):
     def __init__(self, colmap_id, R, T, FoVx, FoVy, image, depth, mask, gt_alpha_mask,
                  image_name, uid,
                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, 
-                 data_device = "cuda", time = 0, Znear=None, Zfar=None
+                 data_device = "cuda", time = 0, Znear=None, Zfar=None,
+                 structure=None
                  ):
         super(Camera, self).__init__()
 
@@ -31,6 +32,9 @@ class Camera(nn.Module):
         self.image_name = image_name
         self.time = time
         self.mask = mask
+        # Optional per-frame structure/segmentation response map ([1, H, W], float in [0, 1]).
+        # `None` when the scene has no structure folder.
+        self.structure = structure
         try:
             self.data_device = torch.device(data_device)
         except Exception as e:

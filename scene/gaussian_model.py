@@ -54,6 +54,8 @@ class GaussianModel:
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
+        self._structure = torch.empty(0)
+        self.has_structure = False
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
@@ -156,6 +158,17 @@ class GaussianModel:
         self._scaling = nn.Parameter(scales.requires_grad_(True))
         self._rotation = nn.Parameter(rots.requires_grad_(True))
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
+        # 结构/分割引导通道：每高斯一个 [0,1] 标量，取自其来源像素的分割响应图。
+        # 冻结（不进优化器），仅用于识别乳头区域并施加一致性先验。
+        structures = getattr(pcd, "structures", None)
+        if structures is not None:
+            structure = torch.from_numpy(np.asarray(structures, dtype=np.float32)).float().cuda()
+            if structure.ndim == 1:
+                structure = structure[:, None]
+            self._structure = structure.clamp(0.0, 1.0)
+        else:
+            self._structure = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.has_structure = bool((self._structure > 0).any())
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
         self._deformation_table = torch.gt(torch.ones((self.get_xyz.shape[0]),device="cuda"),0)
     
@@ -291,6 +304,8 @@ class GaussianModel:
         self._scaling = nn.Parameter(torch.tensor(scales, dtype=torch.float, device="cuda").requires_grad_(True))
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
         self.active_sh_degree = self.max_sh_degree
+        self._structure = torch.zeros((xyz.shape[0], 1), device="cuda")
+        self.has_structure = False
 
     def save_ply(self, path):
         mkdir_p(os.path.dirname(path))
@@ -362,6 +377,7 @@ class GaussianModel:
         self._deformation_accum = self._deformation_accum[valid_points_mask]
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
         self._deformation_table = self._deformation_table[valid_points_mask]
+        self._structure = self._structure[valid_points_mask]
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
 
@@ -388,7 +404,7 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_deformation_table):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_deformation_table, new_structure):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
@@ -407,6 +423,7 @@ class GaussianModel:
         self._rotation = optimizable_tensors["rotation"]
         
         self._deformation_table = torch.cat([self._deformation_table,new_deformation_table],-1)
+        self._structure = torch.cat([self._structure, new_structure], 0)
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self._deformation_accum = torch.zeros((self.get_xyz.shape[0], 3), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -433,7 +450,8 @@ class GaussianModel:
         new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
         new_deformation_table = self._deformation_table[selected_pts_mask].repeat(N)
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_deformation_table)
+        new_structure = self._structure[selected_pts_mask].repeat(N, 1)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_deformation_table, new_structure)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
@@ -451,8 +469,9 @@ class GaussianModel:
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
         new_deformation_table = self._deformation_table[selected_pts_mask]
+        new_structure = self._structure[selected_pts_mask]
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_deformation_table)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_deformation_table, new_structure)
     
     def prune(self, max_grad, min_opacity, extent, max_screen_size):
         prune_mask = (self.get_opacity < min_opacity).squeeze()
@@ -549,3 +568,23 @@ class GaussianModel:
 
     def compute_regulation(self, time_smoothness_weight, l1_time_planes_weight, plane_tv_weight):
         return plane_tv_weight * self._plane_regulation() + time_smoothness_weight * self._time_regulation() + l1_time_planes_weight * self._l1_regulation()
+
+    def structure_rigidity_loss(self, means3D_final, threshold=0.5):
+        """刚体/一致运动先验：约束结构区域（乳头）内高斯的形变位移一致性。
+
+        对满足 ``_structure > threshold`` 的高斯，惩罚其形变位移 Δμ = means3D_final - _xyz
+        的**区域内方差**，即 ``mean_i ||Δμ_i - mean_j(Δμ_j)||^2``。
+
+        含义：鼓励乳头区域内的所有高斯整体平移（内部相对位移小、保持形态），
+        而不约束该区域作为一个整体怎么动；区域外的软组织不施加此约束。
+
+        这等价于（相差常数）区域内两两位移差平方的均值，直接对应
+        “分割区域内它们之间的位移不应当过大”。
+        """
+        region = (self._structure > threshold).squeeze(-1)
+        if not region.any():
+            return torch.zeros((), device=means3D_final.device, dtype=means3D_final.dtype)
+        delta = means3D_final - self._xyz
+        d = delta[region]
+        mean_d = d.mean(dim=0, keepdim=True)
+        return ((d - mean_d) ** 2).mean()

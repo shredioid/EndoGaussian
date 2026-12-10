@@ -122,17 +122,25 @@ def fetchPly(path):
     positions = np.vstack([vertices['x'], vertices['y'], vertices['z']]).T
     colors = np.vstack([vertices['red'], vertices['green'], vertices['blue']]).T / 255.0
     normals = np.vstack([vertices['nx'], vertices['ny'], vertices['nz']]).T
-    return BasicPointCloud(points=positions, colors=colors, normals=normals)
+    structures = None
+    if 'structure' in [p.name for p in vertices.properties]:
+        structures = np.asarray(vertices['structure'], dtype=np.float32)
+    return BasicPointCloud(points=positions, colors=colors, normals=normals, structures=structures)
 
-def storePly(path, xyz, rgb):
+def storePly(path, xyz, rgb, structures=None):
     # Define the dtype for the structured array
     dtype = [('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
             ('nx', 'f4'), ('ny', 'f4'), ('nz', 'f4'),
             ('red', 'u1'), ('green', 'u1'), ('blue', 'u1')]
     
     normals = np.zeros_like(xyz)
+    if structures is not None:
+        structures = np.asarray(structures, dtype=np.float32).reshape(-1, 1)
+        dtype.append(('structure', 'f4'))
+        attributes = np.concatenate((xyz, normals, rgb, structures), axis=1)
+    else:
+        attributes = np.concatenate((xyz, normals, rgb), axis=1)
     elements = np.empty(xyz.shape[0], dtype=dtype)
-    attributes = np.concatenate((xyz, normals, rgb), axis=1)
     elements[:] = list(map(tuple, attributes))
 
     # Create the PlyData object and write to file
@@ -191,7 +199,7 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
                            ply_path=ply_path)
     return scene_info
 
-def readEndoNeRFInfo(datadir, mode, resolution=None):
+def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure'):
     # load camera infos
     from scene.endo_loader import EndoNeRF_Dataset
     # --resolution: 训练分辨率（取图像宽的一边为基准），显存不够时可降，无需重新生成数据
@@ -211,7 +219,8 @@ def readEndoNeRFInfo(datadir, mode, resolution=None):
     endo_dataset = EndoNeRF_Dataset(
         datadir=datadir,
         downsample=downsample,
-        mode=mode
+        mode=mode,
+        structure_folder=structure_folder
     )
     train_cam_infos = endo_dataset.format_infos(split="train")
     test_cam_infos = endo_dataset.format_infos(split="test")
@@ -222,11 +231,11 @@ def readEndoNeRFInfo(datadir, mode, resolution=None):
 
     # initialize sparse point clouds
     ply_path = os.path.join(datadir, "points3d.ply")
-    xyz, rgb, normals = endo_dataset.get_init_pts()
+    xyz, rgb, normals, structures = endo_dataset.get_init_pts()
     
     normals = np.random.random((xyz.shape[0], 3))
-    pcd = BasicPointCloud(points=xyz, colors=rgb, normals=normals)
-    storePly(ply_path, xyz,rgb*255)
+    pcd = BasicPointCloud(points=xyz, colors=rgb, normals=normals, structures=structures)
+    storePly(ply_path, xyz,rgb*255, structures=structures)
 
     try:
         pcd = fetchPly(ply_path)
