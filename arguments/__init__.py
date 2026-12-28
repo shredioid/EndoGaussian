@@ -63,6 +63,7 @@ class ModelParams(ParamGroup):
         # 结构/分割引导通道所在目录名（与 masks/ images/ depth/ 同级）。例如 ERCP 乳头边界图。
         # 目录不存在或为空时自动禁用，不影响原有训练。
         self.structure_folder = "structure"
+        self.reference_frame = 0  # original EndoNeRF training frame ID, independent of segmentation
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -104,6 +105,8 @@ class ModelHiddenParams(ParamGroup):
         self.no_ds=False
         self.no_dr=False
         self.no_do=False
+        # Opt-in scheme 1: shared HexPlane, three motion heads.
+        self.use_local_deformation = False
         super().__init__(parser, "ModelHiddenParams")
         
 class OptimizationParams(ParamGroup):
@@ -151,6 +154,27 @@ class OptimizationParams(ParamGroup):
         # structure_rigidity_weight=0 时关闭；>0 时对区域内高斯的形变位移施加方差惩罚。
         self.structure_rigidity_weight = 0.0
         self.structure_threshold = 0.5
+        # Fine steps before building the immutable 3D partition.
+        self.switch_step = 600
+        self.local_views = 48
+        self.local_block_frames = 5
+        self.local_support = 3.0
+        self.local_tau = 0.15
+        self.local_width = 0.15
+        self.local_core_conf = 0.5
+        self.local_neighbors = 12
+        self.local_depth_tol = 0.08
+        self.local_core_limit = 0.03
+        self.local_band_limit = 0.10
+        self.contour_sigma = 3.0
+        self.stretch_min = 0.7
+        self.stretch_max = 1.5
+        self.local_region_weight = 0.1
+        self.local_contour_weight = 0.1
+        self.local_core_weight = 0.1
+        self.local_jump_weight = 0.05
+        self.local_stretch_weight = 0.05
+        self.local_residual_weight = 0.01
         
         super().__init__(parser, "Optimization Parameters")
 

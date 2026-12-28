@@ -38,14 +38,41 @@ try:
 except ImportError:
     TENSORBOARD_FOUND = False
 
+def check_local_options(dataset, opt, hyper, pipe):
+    if not hyper.use_local_deformation:
+        return
+    if dataset.extra_mark != "endonerf" or dataset.no_fine:
+        raise ValueError("Local S0 requires the EndoNeRF loader and fine training")
+    if hyper.no_grid or hyper.no_dx or pipe.compute_cov3D_python:
+        raise ValueError("S0 needs HexPlane, position deformation and rasterizer covariance")
+    if opt.structure_rigidity_weight:
+        raise ValueError("Disable the old structure rigidity term when training S0")
+    if not 0 < opt.switch_step < opt.iterations:
+        raise ValueError("switch_step must be inside the fine training budget")
+    if not 1 <= opt.local_views <= 64 or not 3 <= opt.local_neighbors <= 32:
+        raise ValueError("Set local_views in [1,64] and local_neighbors in [3,32]")
+    if not (0 < opt.stretch_min < 1 < opt.stretch_max and 0 < opt.local_core_conf <= 1
+            and min(opt.local_width, opt.local_tau, opt.local_depth_tol, opt.local_support,
+                    opt.local_block_frames, opt.contour_sigma) > 0):
+        raise ValueError("Invalid S0 partition or stretch parameters")
+
+
 def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_iterations, 
                          checkpoint_iterations, checkpoint, debug_from,
                          gaussians, scene, stage, tb_writer, train_iter, timer):
     first_iter = 0
-    gaussians.training_setup(opt)
+    use_local = hyper.use_local_deformation and stage == "fine"
     if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint)
-        gaussians.restore(model_params, opt)
+        first_iter = checkpoint["iteration"]
+        gaussians.restore(checkpoint.pop("model"), opt)
+        if "rng" in checkpoint:
+            random.setstate(checkpoint["rng"])
+            torch.set_rng_state(checkpoint["torch_rng"].cpu())
+            torch.cuda.set_rng_state(checkpoint["cuda_rng"].cpu())
+        if use_local and first_iter > opt.switch_step and gaussians.local_state is None:
+            raise ValueError("Missing S0 partition in post-switch checkpoint")
+    else:
+        gaussians.training_setup(opt)
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -61,13 +88,28 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
     progress_bar = tqdm(range(first_iter, final_iter), desc="Training progress")
     first_iter += 1
     
-    lpips_model = lpips.LPIPS(net="vgg").cuda()
+    lpips_model = lpips.LPIPS(net="vgg").cuda() if opt.lambda_lpips else None
     video_cams = scene.getVideoCameras()
     
     if not viewpoint_stack:
         viewpoint_stack = scene.getTrainCameras()
     
-    for iteration in range(first_iter, final_iter+1):        
+    if use_local:
+        from scene.local_motion import local_loss
+        from scene.local_observations import TrainingMasks
+        from scene.local_partition import build_partition
+        masks_train = TrainingMasks(viewpoint_stack, opt)
+        if gaussians.local_state:
+            gaussians.get_xyz.requires_grad_(False)
+
+    for iteration in range(first_iter, final_iter+1):
+        # Exactly switch_step ordinary fine updates. Never recreate the field
+        # or its optimizer when enabling the local heads.
+        if use_local and iteration > opt.switch_step and gaussians.local_state is None:
+            print("[S0] Building training-only partition at fine step", iteration)
+            gaussians.local_state = build_partition(gaussians, masks_train, opt)
+            if gaussians.local_state:
+                gaussians.get_xyz.requires_grad_(False)
         if network_gui.conn == None:
             network_gui.try_connect()
         while network_gui.conn != None:
@@ -109,7 +151,9 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         viewspace_point_tensor_list = []
         
         for viewpoint_cam in viewpoint_cams:
-            render_pkg = render(viewpoint_cam, gaussians, pipe, background, stage=stage)
+            target = masks_train.target(viewpoint_cam) if use_local and gaussians.local_state else None
+            render_pkg = render(viewpoint_cam, gaussians, pipe, background, stage=stage,
+                                render_semantic=target is not None)
             image, depth, viewspace_point_tensor, visibility_filter, radii = \
                 render_pkg["render"], render_pkg["depth"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
             means3D_final = render_pkg["means3D_final"]
@@ -185,6 +229,12 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
                 lpipsloss = lpips_loss(rendered_images,gt_images,lpips_model)
             loss += opt.lambda_lpips * lpipsloss
         
+        if use_local and gaussians.local_state:
+            extra, terms = local_loss(render_pkg, gaussians.local_state, target, opt)
+            loss = loss + extra
+            if tb_writer and iteration % 10 == 0:
+                for name, value in terms.items():
+                    tb_writer.add_scalar("local/" + name, value.item(), iteration)
         loss.backward()
         viewspace_point_tensor_grad = torch.zeros_like(viewspace_point_tensor)
         for idx in range(0, len(viewspace_point_tensor_list)):
@@ -230,7 +280,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             timer.start()
             
             # Densification
-            if iteration < opt.densify_until_iter :
+            if iteration < opt.densify_until_iter and not gaussians.local_state:
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor_grad, visibility_filter)
@@ -261,7 +311,10 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
-                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+                state = dict(stage=stage, iteration=iteration, model=gaussians.capture(),
+                             switch_step=opt.switch_step, rng=random.getstate(),
+                             torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state())
+                torch.save(state, os.path.join(scene.model_path, f"chkpnt_{stage}_{iteration}.pth"))
 
 def training(dataset, hyper, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, expname, extra_mark):
     tb_writer = prepare_output_and_logger(expname)
@@ -270,13 +323,21 @@ def training(dataset, hyper, opt, pipe, testing_iterations, saving_iterations, c
     timer = Timer()
     scene = Scene(dataset, gaussians, load_coarse=args.no_fine)
     timer.start()
-    scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_iterations,
-                             checkpoint_iterations, checkpoint, debug_from,
-                             gaussians, scene, "coarse", tb_writer, opt.coarse_iterations,timer)
-    if not args.no_fine:
+    saved = torch.load(checkpoint) if checkpoint else None
+    if isinstance(saved, tuple):
+        # Historical checkpoints did not include the stage.
+        saved = dict(model=saved[0], iteration=saved[1], stage="fine")
+    if saved and hyper.use_local_deformation and saved.get("switch_step") != opt.switch_step:
+        raise ValueError("Resume S0 with the same switch_step")
+    if not saved or saved["stage"] == "coarse":
         scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_iterations,
-                            checkpoint_iterations, checkpoint, debug_from,
-                            gaussians, scene, "fine", tb_writer, opt.iterations,timer)
+                             checkpoint_iterations, saved, debug_from,
+                             gaussians, scene, "coarse", tb_writer, opt.coarse_iterations, timer)
+    if not args.no_fine:
+        resume = saved if saved and saved["stage"] == "fine" else None
+        scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_iterations,
+                             checkpoint_iterations, resume, debug_from,
+                             gaussians, scene, "fine", tb_writer, opt.iterations, timer)
 
 def prepare_output_and_logger(expname):    
     if not args.model_path:
@@ -369,12 +430,13 @@ if __name__ == "__main__":
     parser.add_argument("--expname", type=str, default = "")
     parser.add_argument("--configs", type=str, default = "")
     args = parser.parse_args(sys.argv[1:])
-    args.save_iterations.append(args.iterations)
     if args.configs:
         import mmcv
         from utils.params_utils import merge_hparams
         config = mmcv.Config.fromfile(args.configs)
         args = merge_hparams(args, config)
+    args.save_iterations.append(args.iterations)
+    check_local_options(lp.extract(args), op.extract(args), hp.extract(args), pp.extract(args))
     print("Optimizing " + args.model_path)
 
     # Initialize system state (RNG)

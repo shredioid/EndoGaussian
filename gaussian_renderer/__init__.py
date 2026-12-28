@@ -15,7 +15,7 @@ from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianR
 from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None, stage="fine"):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None, stage="fine", render_semantic=False):
     """
     Render the scene. 
     
@@ -23,7 +23,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     """
  
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
-    screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
+    screenspace_points = torch.zeros_like(pc.get_xyz, requires_grad=True) + 0
     try:
         screenspace_points.retain_grad()
     except:
@@ -41,10 +41,10 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         tanfovy=tanfovy,
         bg=bg_color,
         scale_modifier=scaling_modifier,
-        viewmatrix=viewpoint_camera.world_view_transform.cuda(),
-        projmatrix=viewpoint_camera.full_proj_transform.cuda(),
+        viewmatrix=viewpoint_camera.world_view_transform.to(pc.get_xyz),
+        projmatrix=viewpoint_camera.full_proj_transform.to(pc.get_xyz),
         sh_degree=pc.active_sh_degree,
-        campos=viewpoint_camera.camera_center.cuda(),
+        campos=viewpoint_camera.camera_center.to(pc.get_xyz),
         prefiltered=False,
         debug=pipe.debug
     )
@@ -55,7 +55,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     # add deformation to each points
     # deformation = pc.get_deformation
     means3D = pc.get_xyz
-    time = torch.tensor(viewpoint_camera.time).to(means3D.device).repeat(means3D.shape[0],1)
+    time = means3D.new_full((len(means3D), 1), viewpoint_camera.time)
     means2D = screenspace_points
     opacity = pc._opacity
 
@@ -72,12 +72,18 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         rotations = pc._rotation
     deformation_point = pc._deformation_table
     
+    state = pc.local_state
+    aux = None
     if stage == "coarse" :
         means3D_deform, scales_deform, rotations_deform, opacity_deform = means3D, scales, rotations, opacity
     else:
-        means3D_deform, scales_deform, rotations_deform, opacity_deform = pc._deformation(means3D[deformation_point], scales[deformation_point], 
-                                                                         rotations[deformation_point], opacity[deformation_point],
-                                                                         time[deformation_point])
+        local = (state, deformation_point) if state and 'reference' in state else None
+        outputs = pc._deformation(means3D[deformation_point], scales[deformation_point],
+                                  rotations[deformation_point], opacity[deformation_point],
+                                  time[deformation_point], local=local)
+        means3D_deform, scales_deform, rotations_deform, opacity_deform = outputs[:4]
+        if local is not None:
+            aux = outputs[4]
     # print(time.max())
     with torch.no_grad():
         pc._deformation_accum[deformation_point] += torch.abs(means3D_deform - means3D[deformation_point])
@@ -106,7 +112,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     if override_color is None:
         if pipe.convert_SHs_python:
             shs_view = pc.get_features.transpose(1, 2).view(-1, 3, (pc.max_sh_degree+1)**2)
-            dir_pp = (pc.get_xyz - viewpoint_camera.camera_center.cuda().repeat(pc.get_features.shape[0], 1))
+            dir_pp = pc.get_xyz - raster_settings.campos
             dir_pp_normalized = dir_pp/dir_pp.norm(dim=1, keepdim=True)
             sh2rgb = eval_sh(pc.active_sh_degree, shs_view, dir_pp_normalized)
             colors_precomp = torch.clamp_min(sh2rgb + 0.5, 0.0)
@@ -128,10 +134,24 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     # They will be excluded from value updates used in the splitting criteria.
-    return {"render": rendered_image,
+    result = {"render": rendered_image,
             "depth": depth,
             "viewspace_points": screenspace_points,
             "visibility_filter" : radii > 0,
             "radii": radii,
             "means3D_final": means3D_final}
+    if aux is not None:
+        result["local_aux"] = aux
+    if render_semantic and state:
+        # Reuse the fused geometry. Only the world-space centers receive
+        # semantic gradients; keep screen-space densification stats RGB-only.
+        known = state['known']
+        colors = torch.stack([state['probability'] * known, known, torch.ones_like(known)], -1)
+        settings = raster_settings._replace(bg=torch.zeros_like(bg_color))
+        result["semantic"], _, _ = GaussianRasterizer(raster_settings=settings)(
+            means3D=means3D_final, means2D=torch.zeros_like(means2D), shs=None,
+            colors_precomp=colors.contiguous(), opacities=opacity.detach(),
+            scales=scales_final.detach(), rotations=rotations_final.detach(),
+            cov3D_precomp=None)
+    return result
 

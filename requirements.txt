@@ -12,3 +12,5 @@ open3d
 torchmetrics
 fpsample
 psutil
+scipy
+opencv-python<4.12

@@ -22,6 +22,7 @@ from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 from scene.deformation import deform_network
+from scene.local_motion import LocalMotion
 from scene.regulation import compute_plane_smoothness
 
 
@@ -47,6 +48,8 @@ class GaussianModel:
         self._xyz = torch.empty(0)
         
         self._deformation = deform_network(args)
+        # None: warming up, {}: attempted but no reliable observations.
+        self.local_state = None
 
         self._deformation_table = torch.empty(0)
         self._features_dc = torch.empty(0)
@@ -65,45 +68,38 @@ class GaussianModel:
         self.setup_functions()
 
     def capture(self):
-        return (
-            self.active_sh_degree,
-            self._xyz,
-            self._deformation.state_dict(),
-            self._deformation_table,
-            # self.grid,
-            self._features_dc,
-            self._features_rest,
-            self._scaling,
-            self._rotation,
-            self._opacity,
-            self.max_radii2D,
-            self.xyz_gradient_accum,
-            self.denom,
-            self.optimizer.state_dict(),
-            self.percent_dense,
-            self.spatial_lr_scale,
-        )
-    
-    def restore(self, model_args, training_args):
-        (self.active_sh_degree, 
-            self._xyz, 
-            self._deformation_table,
-            self._deformation,
-            # self.grid,
-            self._features_dc, 
-            self._features_rest,
-            self._scaling, 
-            self._rotation, 
-            self._opacity,
-            self.max_radii2D, 
-            xyz_gradient_accum, 
-            denom,
-            opt_dict, 
-            self.spatial_lr_scale) = model_args
+        return dict(version=2, active_sh_degree=self.active_sh_degree, xyz=self._xyz,
+                    deformation=self._deformation.state_dict(), table=self._deformation_table,
+                    features_dc=self._features_dc, features_rest=self._features_rest,
+                    scaling=self._scaling, rotation=self._rotation, opacity=self._opacity,
+                    radii=self.max_radii2D, gradients=self.xyz_gradient_accum, denom=self.denom,
+                    optimizer=self.optimizer.state_dict(), spatial_lr_scale=self.spatial_lr_scale,
+                    accum=self._deformation_accum, structure=self._structure, local=self.local_state)
+
+    def restore(self, data, training_args):
+        # Older capture() tuples contain a state dict (not the network itself).
+        if isinstance(data, tuple):
+            keys = ('active_sh_degree', 'xyz', 'deformation', 'table', 'features_dc',
+                    'features_rest', 'scaling', 'rotation', 'opacity', 'radii', 'gradients',
+                    'denom', 'optimizer', 'percent_dense', 'spatial_lr_scale')
+            data = dict(zip(keys, data))
+        self.active_sh_degree = data['active_sh_degree']
+        self._xyz = data['xyz']
+        self._deformation.load_state_dict(data['deformation'])
+        self._deformation_table = data['table']
+        self._features_dc, self._features_rest = data['features_dc'], data['features_rest']
+        self._scaling, self._rotation, self._opacity = data['scaling'], data['rotation'], data['opacity']
+        self.max_radii2D = data['radii']
+        self.spatial_lr_scale = data['spatial_lr_scale']
+        self._structure = data.get('structure', torch.zeros_like(self._opacity))
+        self.has_structure = bool(self._structure.any())
+        self.local_state = data.get('local')
         self.training_setup(training_args)
-        self.xyz_gradient_accum = xyz_gradient_accum
-        self.denom = denom
-        self.optimizer.load_state_dict(opt_dict)
+        self.xyz_gradient_accum = data['gradients']
+        self.denom = data['denom']
+        if 'accum' in data:
+            self._deformation_accum = data['accum']
+        self.optimizer.load_state_dict(data['optimizer'])
 
     @property
     def get_scaling(self):
@@ -176,9 +172,9 @@ class GaussianModel:
         self.percent_dense = training_args.percent_dense
         # 点数上限（显存保险，见 arguments/__init__.py 的 max_points 说明）
         self.max_points = int(getattr(training_args, "max_points", 0) or 0)
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self._deformation_accum = torch.zeros((self.get_xyz.shape[0],3),device="cuda")
+        self.xyz_gradient_accum = self._xyz.new_zeros((len(self._xyz), 1))
+        self.denom = torch.zeros_like(self.xyz_gradient_accum)
+        self._deformation_accum = torch.zeros_like(self._xyz)
         
         l = [
             {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
@@ -244,21 +240,37 @@ class GaussianModel:
     def load_model(self, path):
         print("loading model from exists{}".format(path))
         
-        weight_dict = torch.load(os.path.join(path,"deformation.pth"),map_location="cuda")
+        device = self._xyz.device
+        weight_dict = torch.load(os.path.join(path, "deformation.pth"), map_location=device)
+        has_heads = any(k.startswith("deformation_net.local_motion.") for k in weight_dict)
+        self.local_state = None
+        if has_heads:
+            if not hasattr(self._deformation.deformation_net, 'local_motion'):
+                net = self._deformation.deformation_net
+                net.local_motion = LocalMotion(net.W)
+            region = torch.load(os.path.join(path, "target_region_state.pth"), map_location=device)
+            if region['version'] != 1 or not torch.equal(region['xyz'], self._xyz.detach()):
+                raise ValueError("Local partition and point_cloud.ply do not match")
+            self.local_state = region['state']
+        elif hasattr(self._deformation.deformation_net, 'local_motion'):
+            raise ValueError("Baseline weights: use the original non-local config for rendering")
         self._deformation.load_state_dict(weight_dict)
-        self._deformation = self._deformation.to("cuda")
-        
-        self._deformation_table = torch.gt(torch.ones((self.get_xyz.shape[0]),device="cuda"),0)
+        self._deformation = self._deformation.to(device)
+
+        self._deformation_table = torch.ones(len(self._xyz), device=device, dtype=torch.bool)
         if os.path.exists(os.path.join(path, "deformation_table.pth")):
-            self._deformation_table = torch.load(os.path.join(path, "deformation_table.pth"),map_location="cuda")
-            
-        self._deformation_accum = torch.zeros((self.get_xyz.shape[0],3),device="cuda")
+            self._deformation_table = torch.load(os.path.join(path, "deformation_table.pth"), map_location=device)
+
+        self._deformation_accum = torch.zeros_like(self._xyz)
         if os.path.exists(os.path.join(path, "deformation_accum.pth")):
-            self._deformation_accum = torch.load(os.path.join(path, "deformation_accum.pth"),map_location="cuda")
-        
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+            self._deformation_accum = torch.load(os.path.join(path, "deformation_accum.pth"), map_location=device)
+
+        self.max_radii2D = self._xyz.new_zeros(len(self._xyz))
 
     def save_deformation(self, path):
+        if hasattr(self._deformation.deformation_net, 'local_motion'):
+            torch.save(dict(version=1, xyz=self._xyz.detach(), state=self.local_state),
+                       os.path.join(path, "target_region_state.pth"))
         torch.save(self._deformation.state_dict(),os.path.join(path, "deformation.pth"))
         torch.save(self._deformation_table,os.path.join(path, "deformation_table.pth"))
         torch.save(self._deformation_accum,os.path.join(path, "deformation_accum.pth"))

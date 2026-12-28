@@ -199,7 +199,7 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
                            ply_path=ply_path)
     return scene_info
 
-def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure'):
+def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure', reference_frame=0):
     # load camera infos
     from scene.endo_loader import EndoNeRF_Dataset
     # --resolution: 训练分辨率（取图像宽的一边为基准），显存不够时可降，无需重新生成数据
@@ -222,6 +222,10 @@ def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure
         mode=mode,
         structure_folder=structure_folder
     )
+    if reference_frame not in endo_dataset.train_idxs:
+        raise ValueError("reference_frame must belong to the training split")
+    endo_dataset.train_idxs.remove(reference_frame)
+    endo_dataset.train_idxs.insert(0, reference_frame)
     train_cam_infos = endo_dataset.format_infos(split="train")
     test_cam_infos = endo_dataset.format_infos(split="test")
     video_cam_infos = endo_dataset.format_infos(split="video")

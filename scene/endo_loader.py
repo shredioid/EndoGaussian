@@ -193,7 +193,7 @@ class EndoNeRF_Dataset(object):
             raise ValueError(f"[Structure] expected 2D or 3D data, got shape {arr.shape} from {path}")
 
         if arr.dtype == np.uint8:
-            arr = arr.astype(np.float32) / 255.0
+            arr = arr.astype(np.float32) / (255.0 if arr.max() > 1 else 1.0)
         elif arr.dtype == np.uint16:
             arr = arr.astype(np.float32) / 65535.0
         else:
@@ -201,6 +201,10 @@ class EndoNeRF_Dataset(object):
             if arr.max() > 1.0:
                 arr = arr / 255.0
         return np.clip(arr, 0.0, 1.0)
+
+    def _read_mono_depth(self, idx):
+        depth = np.array(Image.open(self.depth_paths[idx]))
+        return self._resize((depth[..., 0] if depth.ndim == 3 else depth) / 255.0)
 
     def _load_structure(self, idx):
         """Return the resized [0, 1] structure map for frame `idx`, or None if unavailable."""
@@ -210,7 +214,14 @@ class EndoNeRF_Dataset(object):
         spath = self.structure_by_stem.get(img_stem)
         if spath is None:
             return None
-        return self._resize(self._read_structure_array(spath))
+        arr = self._read_structure_array(spath)
+        if arr.ndim != 2 or not np.isfinite(arr).all():
+            raise ValueError("Expected a finite single-channel prediction: " + spath)
+        if (arr.shape[1], arr.shape[0]) != self.img_wh:
+            hard = np.all((arr == 0) | (arr == 1))
+            arr = cv2.resize(arr, self.img_wh,
+                             interpolation=cv2.INTER_NEAREST if hard else cv2.INTER_LINEAR)
+        return arr
 
     def format_infos(self, split):
         cameras = []
@@ -231,7 +242,7 @@ class EndoNeRF_Dataset(object):
                 inf_depth = np.percentile(depth[depth!=0], 99.8)
                 depth = np.clip(depth, close_depth, inf_depth)
             elif self.mode == 'monocular':
-                depth = self._resize(np.array(Image.open(self.depth_paths[idx]))[...,0] / 255.0)
+                depth = self._read_mono_depth(idx)
                 depth[depth!=0] = (1 / depth[depth!=0])*0.4
                 depth[depth==0] = depth.max()
                 depth = depth[...,None]
@@ -287,9 +298,10 @@ class EndoNeRF_Dataset(object):
             structures = structs_total[sel_idxs]
             normals = np.zeros((pts.shape[0], 3))
         elif self.mode == 'monocular':
-            color, depth, mask, structure = self.get_color_depth_mask(0, mode=self.mode)
+            reference = self.train_idxs[0]
+            color, depth, mask, structure = self.get_color_depth_mask(reference, mode=self.mode)
             pts, colors, _, structures = self.get_pts_cam(depth, mask, color, disable_mask=False, structure=structure)
-            pts = self.get_pts_wld(pts, self.image_poses[0])
+            pts = self.get_pts_wld(pts, self.image_poses[reference])
             # 限制初始点数（见 __init__ 的 self.init_pts 说明），避免占位 mask 造成 OOM
             if self.init_pts and pts.shape[0] > self.init_pts:
                 sel_idxs = np.random.choice(pts.shape[0], self.init_pts, replace=False)
@@ -317,7 +329,7 @@ class EndoNeRF_Dataset(object):
             inf_depth = np.percentile(depth[depth!=0], 99.8)
             depth = np.clip(depth, close_depth, inf_depth)
         else:
-            depth = self._resize(np.array(Image.open(self.depth_paths[idx]))[..., 0] / 255.0)
+            depth = self._read_mono_depth(idx)
             depth[depth!=0] = (1 / depth[depth!=0])*0.4
             depth[depth==0] = depth.max()
 

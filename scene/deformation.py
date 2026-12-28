@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.init as init
+from scene.local_motion import LocalMotion
 from scene.hexplane import HexPlaneField
 
 class Deformation(nn.Module):
@@ -43,18 +44,18 @@ class Deformation(nn.Module):
         h = self.feature_out(h)
         return h
 
-    def forward(self, rays_pts_emb, scales_emb=None, rotations_emb=None, opacity = None, time_emb=None):
+    def forward(self, rays_pts_emb, scales_emb=None, rotations_emb=None, opacity = None, time_emb=None, local=None):
         if time_emb is None:
             return self.forward_static(rays_pts_emb[:,:3])
         else:
-            return self.forward_dynamic(rays_pts_emb, scales_emb, rotations_emb, opacity, time_emb)
+            return self.forward_dynamic(rays_pts_emb, scales_emb, rotations_emb, opacity, time_emb, local)
 
     def forward_static(self, rays_pts_emb):
         grid_feature = self.grid(rays_pts_emb[:,:3])
         dx = self.static_mlp(grid_feature)
         return rays_pts_emb[:, :3] + dx
 
-    def forward_dynamic(self,rays_pts_emb, scales_emb, rotations_emb, opacity_emb, time_emb):
+    def forward_dynamic(self,rays_pts_emb, scales_emb, rotations_emb, opacity_emb, time_emb, local=None):
         hidden = self.query_time(rays_pts_emb, scales_emb, rotations_emb, time_emb).float()
         
         if self.args.no_dx:
@@ -81,6 +82,10 @@ class Deformation(nn.Module):
             do = self.opacity_deform(hidden) 
             opacity = opacity_emb[:,:1] + do
 
+        if local is not None:
+            state, active = local
+            pts, aux = self.local_motion(hidden, pts, time_emb, state, active)
+            return pts, scales, rotations, opacity, aux
         return pts, scales, rotations, opacity
     
     def get_mlp_parameters(self):
@@ -117,10 +122,12 @@ class deform_network(nn.Module):
         self.register_buffer('rotation_scaling_poc', torch.FloatTensor([(2**i) for i in range(scale_rotation_pe)]))
         self.register_buffer('opacity_poc', torch.FloatTensor([(2**i) for i in range(opacity_pe)]))
         self.apply(initialize_weights)
+        if getattr(args, "use_local_deformation", False):
+            self.deformation_net.local_motion = LocalMotion(net_width)
     
-    def forward(self, point, scales=None, rotations=None, opacity=None, times_sel=None):
+    def forward(self, point, scales=None, rotations=None, opacity=None, times_sel=None, local=None):
         if times_sel is not None:
-            return self.forward_dynamic(point, scales, rotations, opacity, times_sel)
+            return self.forward_dynamic(point, scales, rotations, opacity, times_sel, local)
         else:
             return self.forward_static(point)
         
@@ -128,15 +135,9 @@ class deform_network(nn.Module):
         points = self.deformation_net(points)
         return points
 
-    def forward_dynamic(self, point, scales=None, rotations=None, opacity=None, times_sel=None):
-        # times_emb = poc_fre(times_sel, self.time_poc)
-        means3D, scales, rotations, opacity = self.deformation_net( point,
-                                                scales,
-                                                rotations,
-                                                opacity,
-                                                times_sel)
-        return means3D, scales, rotations, opacity
-    
+    def forward_dynamic(self, point, scales=None, rotations=None, opacity=None, times_sel=None, local=None):
+        return self.deformation_net(point, scales, rotations, opacity, times_sel, local)
+
     def get_mlp_parameters(self):
         return self.deformation_net.get_mlp_parameters() + list(self.timenet.parameters())
     
