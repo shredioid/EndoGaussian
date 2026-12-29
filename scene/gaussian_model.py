@@ -158,7 +158,7 @@ class GaussianModel:
         # 冻结（不进优化器），仅用于识别乳头区域并施加一致性先验。
         structures = getattr(pcd, "structures", None)
         if structures is not None:
-            structure = torch.from_numpy(np.asarray(structures, dtype=np.float32)).float().cuda()
+            structure = torch.from_numpy(np.ascontiguousarray(structures, dtype=np.float32)).float().cuda()
             if structure.ndim == 1:
                 structure = structure[:, None]
             self._structure = structure.clamp(0.0, 1.0)
