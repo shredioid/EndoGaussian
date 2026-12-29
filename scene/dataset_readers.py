@@ -342,9 +342,67 @@ def readHamlynInfo(datadir, mode):
 
     return scene_info
 
+
+def readC3VDInfo(datadir, mode='binocular', resolution=None, test_every=8,
+                 init_pts=200_000, intrinsics_path=None, reference_frame=0):
+    # load camera infos
+    from scene.c3vd_loader import C3VD_Dataset
+    # --resolution: 训练分辨率（取图像宽的一边为基准），显存不够时可降
+    downsample = 1.0
+    try:
+        res = float(resolution) if resolution is not None else -1.0
+    except (TypeError, ValueError):
+        res = -1.0
+    if res > 0:
+        rgb_dir = os.path.join(datadir, "rgb")
+        names = sorted(n for n in os.listdir(rgb_dir) if n.lower().endswith(".png")) \
+            if os.path.isdir(rgb_dir) else []
+        if names:
+            with Image.open(os.path.join(rgb_dir, names[0])) as _im:
+                downsample = float(_im.size[0]) / res
+            print(f"[C3VD] resolution={res:g} -> downsample={downsample:g}")
+    dataset = C3VD_Dataset(
+        datadir=datadir,
+        downsample=downsample,
+        test_every=test_every,
+        mode=mode,
+        init_pts=init_pts,
+        intrinsics_path=intrinsics_path,
+        reference_frame=reference_frame,
+    )
+    train_cam_infos = dataset.format_infos(split="train")
+    test_cam_infos = dataset.format_infos(split="test")
+    video_cam_infos = dataset.format_infos(split="video")
+
+    # get normalizations
+    nerf_normalization = getNerfppNorm(train_cam_infos)
+
+    # initialize sparse point clouds
+    ply_path = os.path.join(datadir, "points3d.ply")
+    xyz, rgb, normals, structures = dataset.get_init_pts()
+    normals = np.random.random((xyz.shape[0], 3))
+    pcd = BasicPointCloud(points=xyz, colors=rgb, normals=normals, structures=structures)
+    storePly(ply_path, xyz, rgb * 255, structures=structures)
+
+    try:
+        pcd = fetchPly(ply_path)
+    except Exception:
+        pcd = None
+
+    scene_info = SceneInfo(point_cloud=pcd,
+                           train_cameras=train_cam_infos,
+                           test_cameras=test_cam_infos,
+                           video_cameras=video_cam_infos,
+                           nerf_normalization=nerf_normalization,
+                           ply_path=ply_path,
+                           maxtime=dataset.get_maxtime())
+    return scene_info
+
+
 sceneLoadTypeCallbacks = {
     "Colmap": readColmapSceneInfo,
     "endonerf": readEndoNeRFInfo,
     "scared": readScaredInfo,
-    "hamlyn": readHamlynInfo
+    "hamlyn": readHamlynInfo,
+    "c3vd": readC3VDInfo
 }

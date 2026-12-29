@@ -47,6 +47,13 @@ class Scene:
         elif os.path.exists(os.path.join(args.source_path, "poses_bounds.npy")) and args.extra_mark == 'hamlyn':
             scene_info = sceneLoadTypeCallbacks["hamlyn"](args.source_path, mode=args.mode)
             print("Found poses_bounds.py and extra marks with EndoNeRf")
+        elif os.path.exists(os.path.join(args.source_path, "pose.txt")):
+            scene_info = sceneLoadTypeCallbacks["c3vd"](args.source_path, mode=args.mode,
+                                                        resolution=args.resolution,
+                                                        init_pts=args.init_pts,
+                                                        intrinsics_path=args.c3vd_intrinsics,
+                                                        reference_frame=getattr(args, "reference_frame", 0))
+            print("Found pose.txt, assuming C3VD / C3VDv2 data!")
         elif os.path.exists(os.path.join(args.source_path, "point_cloud.obj")) or os.path.exists(os.path.join(args.source_path, "left_point_cloud.obj")):
             scene_info = sceneLoadTypeCallbacks["scared"](args.source_path, mode=args.mode, init_pts=args.init_pts)
             print("Found point_cloud.obj, assuming SCARED data!")

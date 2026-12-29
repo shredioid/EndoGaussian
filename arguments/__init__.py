@@ -60,6 +60,9 @@ class ModelParams(ParamGroup):
         self.mode = 'binocular'
         self.no_fine = False
         self.init_pts = 200_000
+        # C3VD/C3VDv2: 可选的 Scaramuzza 全向内参文件路径（默认 <source_path>/camera_intrinsics.txt，
+        # 缺省回落到官方 C3VDv2 标定）。空字符串表示不指定。
+        self.c3vd_intrinsics = ""
         # 结构/分割引导通道所在目录名（与 masks/ images/ depth/ 同级）。例如 ERCP 乳头边界图。
         # 目录不存在或为空时自动禁用，不影响原有训练。
         self.structure_folder = "structure"
