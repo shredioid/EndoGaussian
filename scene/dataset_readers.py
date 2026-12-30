@@ -199,7 +199,8 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
                            ply_path=ply_path)
     return scene_info
 
-def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure'):
+def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure',
+                     init_pts=200_000, ply_path=None):
     # load camera infos
     from scene.endo_loader import EndoNeRF_Dataset
     # --resolution: 训练分辨率（取图像宽的一边为基准），显存不够时可降，无需重新生成数据
@@ -218,6 +219,7 @@ def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure
             print(f"[EndoNeRF] resolution={res:g} -> downsample={downsample:g}")
     endo_dataset = EndoNeRF_Dataset(
         datadir=datadir,
+        init_pts=init_pts,
         downsample=downsample,
         mode=mode,
         structure_folder=structure_folder
@@ -230,7 +232,9 @@ def readEndoNeRFInfo(datadir, mode, resolution=None, structure_folder='structure
     nerf_normalization = getNerfppNorm(train_cam_infos)
 
     # initialize sparse point clouds
-    ply_path = os.path.join(datadir, "points3d.ply")
+    # Keep each run's initialization separate from the shared dataset.
+    if ply_path is None:
+        ply_path = os.path.join(datadir, "points3d.ply")
     xyz, rgb, normals, structures = endo_dataset.get_init_pts()
     
     normals = np.random.random((xyz.shape[0], 3))

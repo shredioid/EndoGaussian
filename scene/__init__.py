@@ -41,7 +41,9 @@ class Scene:
         elif os.path.exists(os.path.join(args.source_path, "poses_bounds.npy")) and args.extra_mark == 'endonerf':
             scene_info = sceneLoadTypeCallbacks["endonerf"](args.source_path, mode=args.mode,
                                                             resolution=args.resolution,
-                                                            structure_folder=args.structure_folder)
+                                                            structure_folder=args.structure_folder,
+                                                            init_pts=getattr(args, "init_pts", 200_000),
+                                                            ply_path=os.path.join(self.model_path, "input.ply") if self.model_path else None)
             print("Found poses_bounds.py and extra marks with EndoNeRf")
         elif os.path.exists(os.path.join(args.source_path, "poses_bounds.npy")) and args.extra_mark == 'hamlyn':
             scene_info = sceneLoadTypeCallbacks["hamlyn"](args.source_path, mode=args.mode)
